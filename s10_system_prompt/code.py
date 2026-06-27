@@ -3,7 +3,7 @@
 s10: System Prompt — Runtime prompt assembly with caching.
 
 Run:  python s10_system_prompt/code.py
-Need: pip install anthropic python-dotenv + .env with ANTHROPIC_API_KEY
+Need: pip install openai python-dotenv + .env with DEEPSEEK_API_KEY
 
 Changes from s09:
   - PROMPT_SECTIONS: topic-keyed dict of prompt fragments
@@ -23,18 +23,22 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=True)
 
-WORKDIR = Path.cwd()
+WORKDIR = ROOT
 MEMORY_DIR = WORKDIR / ".memory"
 MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("Missing DEEPSEEK_API_KEY. Set it before running this script.")
+
+client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+MODEL = os.getenv("MODEL_ID", "deepseek-v4-flash")
 
 
 # ── Prompt Sections ──
@@ -132,20 +136,20 @@ def run_write(path: str, content: str) -> str:
 
 
 TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object",
-                      "properties": {"command": {"type": "string"}},
-                      "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "limit": {"type": "integer"}},
-                      "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+     "parameters": {"type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+     "parameters": {"type": "object",
+                    "properties": {"path": {"type": "string"},
+                                   "limit": {"type": "integer"}},
+                    "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+     "parameters": {"type": "object",
+                    "properties": {"path": {"type": "string"},
+                                   "content": {"type": "string"}},
+                    "required": ["path", "content"]}}},
 ]
 
 TOOL_HANDLERS = {"bash": run_bash, "read_file": run_read, "write_file": run_write}
@@ -171,26 +175,47 @@ def update_context(context: dict, messages: list) -> dict:
 
 def agent_loop(messages: list, context: dict):
     """Main loop — uses assembled system prompt instead of hardcoded SYSTEM."""
+    # 进入循环前动态获取系统提示词
     system = get_system_prompt(context)
     while True:
-        response = client.messages.create(
-            model=MODEL, system=system, messages=messages,
-            tools=TOOLS, max_tokens=8000)
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "system", "content": system}, *messages],
+            tools=TOOLS,
+            max_tokens=8000,
+        )
+        message = response.choices[0].message
+
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
+
+        if not message.tool_calls:
             return
 
-        results = []
-        for block in response.content:
-            if block.type != "tool_use":
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": f"Error: Invalid tool arguments: {e}",
+                })
                 continue
-            print(f"\033[36m> {block.name}\033[0m")
-            handler = TOOL_HANDLERS.get(block.name)
-            output = handler(**block.input) if handler else f"Unknown: {block.name}"
+            print(f"\033[36m> {tool_name}\033[0m")
+            handler = TOOL_HANDLERS.get(tool_name)
+            output = handler(**args) if handler else f"Unknown: {tool_name}"
             print(str(output)[:200])
-            results.append({"type": "tool_result",
-                            "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": output,
+            })
 
         # Re-evaluate context and prompt after each tool round
         context = update_context(context, messages)
@@ -212,7 +237,7 @@ if __name__ == "__main__":
         history.append({"role": "user", "content": query})
         agent_loop(history, context)
         context = update_context(context, history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text":
-                print(block.text)
+        response_content = history[-1]["content"]
+        if isinstance(response_content, str):
+            print(response_content)
         print()

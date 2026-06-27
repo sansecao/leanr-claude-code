@@ -23,12 +23,14 @@ until the model decides to stop. Production agents layer
 policy, hooks, and lifecycle controls on top.
 
 Usage:
-    pip install anthropic python-dotenv
-    ANTHROPIC_API_KEY=... python s01_agent_loop/code.py
+    pip install openai python-dotenv
+    DEEPSEEK_API_KEY=... python s01_agent_loop/code.py
 """
 
+import json
 import os
 import subprocess
+from pathlib import Path
 
 try:
     import readline
@@ -40,27 +42,33 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=True)
 
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("Missing DEEPSEEK_API_KEY. Set it before running this script.")
 
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+MODEL = os.getenv("MODEL_ID", "deepseek-v4-flash")
 
 SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."
 
 # ── Tool definition: just bash ────────────────────────────
 TOOLS = [{
-    "name": "bash",
-    "description": "Run a shell command.",
-    "input_schema": {
-        "type": "object",
-        "properties": {"command": {"type": "string"}},
-        "required": ["command"],
+    "type": "function",
+    "function": {
+        "name": "bash",
+        "description": "Run a shell command.",
+        "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
     },
 }]
 
@@ -84,33 +92,51 @@ def run_bash(command: str) -> str:
 # ── The core pattern: a while loop that calls tools until the model stops ──
 def agent_loop(messages: list):
     while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "system", "content": SYSTEM}, *messages],
+            tools=TOOLS,
+            max_tokens=8000,
         )
+        message = response.choices[0].message
 
         # Append assistant turn
-        messages.append({"role": "assistant", "content": response.content})
+        assistant_message = {
+            "role": "assistant",
+            "content": message.content or "",
+        }
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
 
         # If the model didn't call a tool, we're done
-        if response.stop_reason != "tool_use":
+        if not message.tool_calls:
             return
 
         # Execute each tool call, collect results
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                print(f"\033[33m$ {block.input['command']}\033[0m")
-                output = run_bash(block.input["command"])
-                print(output[:200])
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": output,
-                })
+        for tool_call in message.tool_calls:
+            if tool_call.function.name != "bash":
+                output = f"Error: Unknown tool {tool_call.function.name}"
+            else:
+                try:
+                    args = json.loads(tool_call.function.arguments or "{}")
+                except json.JSONDecodeError as e:
+                    args = {}
+                    output = f"Error: Invalid tool arguments: {e}"
 
-        # Feed tool results back, loop continues
-        messages.append({"role": "user", "content": results})
+                if args:
+                    command = args.get("command", "")
+                    print(f"\033[33m$ {command}\033[0m")
+                    output = run_bash(command)
+                    print(output[:200])
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": output,
+            })
 
 
 # ── Entry point ──────────────────────────────────────────
@@ -130,8 +156,6 @@ if __name__ == "__main__":
         agent_loop(history)
         # Print the model's final text response
         response_content = history[-1]["content"]
-        if isinstance(response_content, list):
-            for block in response_content:
-                if getattr(block, "type", None) == "text":
-                    print(block.text)
+        if isinstance(response_content, str):
+            print(response_content)
         print()

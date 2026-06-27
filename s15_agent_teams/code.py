@@ -3,7 +3,7 @@
 s15: Agent Teams — MessageBus + spawn_teammate_thread + inbox injection.
 
 Run:  python s15_agent_teams/code.py
-Need: pip install anthropic python-dotenv + .env with ANTHROPIC_API_KEY
+Need: pip install openai python-dotenv + .env with DEEPSEEK_API_KEY
 
 Changes from s14:
   - MessageBus class: file-based mailboxes (.mailboxes/*.jsonl)
@@ -31,18 +31,22 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=True)
 
-WORKDIR = Path.cwd()
+WORKDIR = ROOT
 MEMORY_DIR = WORKDIR / ".memory"
 MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("Missing DEEPSEEK_API_KEY. Set it before running this script.")
+
+client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+MODEL = os.getenv("MODEL_ID", "deepseek-v4-flash")
 
 # ── Task System (from s12, synced) ──
 
@@ -280,7 +284,7 @@ def should_run_background(tool_name: str, tool_input: dict) -> bool:
     return is_slow_operation(tool_name, tool_input)
 
 
-def execute_tool(block) -> str:
+def execute_tool(tool_name: str, tool_input: dict) -> str:
     """Execute a tool call block, return output."""
     handler = {
         "bash": run_bash, "read_file": run_read, "write_file": run_write,
@@ -291,28 +295,28 @@ def execute_tool(block) -> str:
         "cancel_cron": run_cancel_cron,
         "spawn_teammate": run_spawn_teammate,
         "send_message": run_send_message, "check_inbox": run_check_inbox,
-    }.get(block.name)
+    }.get(tool_name)
     if handler:
-        return handler(**block.input)
-    return f"Unknown tool: {block.name}"
+        return handler(**tool_input)
+    return f"Unknown tool: {tool_name}"
 
 
-def start_background_task(block) -> str:
+def start_background_task(tool_call, tool_name: str, tool_input: dict) -> str:
     """Run tool in a daemon thread. Returns background task ID."""
     global _bg_counter
     _bg_counter += 1
     bg_id = f"bg_{_bg_counter:04d}"
-    cmd = block.input.get("command", block.name)
+    cmd = tool_input.get("command", tool_name)
 
     def worker():
-        result = execute_tool(block)
+        result = execute_tool(tool_name, tool_input)
         with background_lock:
             background_tasks[bg_id]["status"] = "completed"
             background_results[bg_id] = result
 
     with background_lock:
         background_tasks[bg_id] = {
-            "tool_use_id": block.id,
+            "tool_call_id": tool_call.id,
             "command": cmd,
             "status": "running",
         }
@@ -641,25 +645,25 @@ def spawn_teammate_thread(name: str, role: str, prompt: str) -> str:
     def run():
         messages = [{"role": "user", "content": prompt}]
         sub_tools = [
-            {"name": "bash", "description": "Run a shell command.",
-             "input_schema": {"type": "object",
-                              "properties": {"command": {"type": "string"}},
-                              "required": ["command"]}},
-            {"name": "read_file", "description": "Read file contents.",
-             "input_schema": {"type": "object",
-                              "properties": {"path": {"type": "string"}},
-                              "required": ["path"]}},
-            {"name": "write_file", "description": "Write content to a file.",
-             "input_schema": {"type": "object",
-                              "properties": {"path": {"type": "string"},
-                                             "content": {"type": "string"}},
-                              "required": ["path", "content"]}},
-            {"name": "send_message",
+            {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+             "parameters": {"type": "object",
+                            "properties": {"command": {"type": "string"}},
+                            "required": ["command"]}}},
+            {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+             "parameters": {"type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"]}}},
+            {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+             "parameters": {"type": "object",
+                            "properties": {"path": {"type": "string"},
+                                           "content": {"type": "string"}},
+                            "required": ["path", "content"]}}},
+            {"type": "function", "function": {"name": "send_message",
              "description": "Send a message to another agent.",
-             "input_schema": {"type": "object",
-                              "properties": {"to": {"type": "string"},
-                                             "content": {"type": "string"}},
-                              "required": ["to", "content"]}},
+             "parameters": {"type": "object",
+                            "properties": {"to": {"type": "string"},
+                                           "content": {"type": "string"}},
+                            "required": ["to", "content"]}}},
         ]
         sub_handlers = {
             "bash": run_bash, "read_file": run_read, "write_file": run_write,
@@ -673,34 +677,43 @@ def spawn_teammate_thread(name: str, role: str, prompt: str) -> str:
                 messages.append({"role": "user",
                                  "content": f"<inbox>{json.dumps(inbox)}</inbox>"})
             try:
-                response = client.messages.create(
-                    model=MODEL, system=system, messages=messages[-20:],
+                response = client.chat.completions.create(
+                    model=MODEL,
+                    messages=[{"role": "system", "content": system}, *messages[-20:]],
                     tools=sub_tools, max_tokens=8000)
             except Exception:
                 break
-            messages.append({"role": "assistant", "content": response.content})
-            if response.stop_reason != "tool_use":
+
+            message = response.choices[0].message
+            assistant_message = {"role": "assistant", "content": message.content or ""}
+            if message.tool_calls:
+                assistant_message["tool_calls"] = [
+                    tool_call.model_dump() for tool_call in message.tool_calls
+                ]
+            messages.append(assistant_message)
+            if not message.tool_calls:
                 break
-            results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    handler = sub_handlers.get(block.name)
-                    output = handler(**block.input) if handler else "Unknown"
-                    results.append({"type": "tool_result",
-                                    "tool_use_id": block.id,
-                                    "content": str(output)})
-            messages.append({"role": "user", "content": results})
+            for tool_call in message.tool_calls:
+                tool_name = tool_call.function.name
+                try:
+                    args = json.loads(tool_call.function.arguments or "{}")
+                except json.JSONDecodeError as e:
+                    output = f"Error: Invalid tool arguments: {e}"
+                else:
+                    handler = sub_handlers.get(tool_name)
+                    output = handler(**args) if handler else "Unknown"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": str(output),
+                })
 
         # Send final summary to Lead
         summary = "Done."
         for msg in reversed(messages):
-            if msg["role"] == "assistant" and isinstance(msg["content"], list):
-                for b in msg["content"]:
-                    if getattr(b, "type", None) == "text":
-                        summary = b.text
-                        break
-                else:
-                    continue
+            if msg["role"] == "assistant" and isinstance(msg.get("content"), str):
+                if msg["content"].strip():
+                    summary = msg["content"]
                 break
         BUS.send(name, "lead", summary, "result")
         active_teammates.pop(name, None)
@@ -735,91 +748,88 @@ def run_check_inbox() -> str:
 
 # ── Tool Definitions ──
 
+def function_tool(name: str, description: str, parameters: dict) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+        },
+    }
+
+
 TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object",
-                      "properties": {
-                          "command": {"type": "string"},
-                          "run_in_background": {"type": "boolean"}},
-                      "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "limit": {"type": "integer"}},
-                      "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
-    {"name": "create_task",
-     "description": "Create a new task with optional blockedBy dependencies.",
-     "input_schema": {"type": "object",
-                      "properties": {
-                          "subject": {"type": "string"},
-                          "description": {"type": "string"},
-                          "blockedBy": {"type": "array",
-                                        "items": {"type": "string"}}},
-                      "required": ["subject"]}},
-    {"name": "list_tasks",
-     "description": "List all tasks with status, owner, and dependencies.",
-     "input_schema": {"type": "object", "properties": {},
-                      "required": []}},
-    {"name": "get_task",
-     "description": "Get full details of a specific task by ID.",
-     "input_schema": {"type": "object",
-                      "properties": {"task_id": {"type": "string"}},
-                      "required": ["task_id"]}},
-    {"name": "claim_task",
-     "description": "Claim a pending task. Sets owner, changes status to in_progress.",
-     "input_schema": {"type": "object",
-                      "properties": {"task_id": {"type": "string"}},
-                      "required": ["task_id"]}},
-    {"name": "complete_task",
-     "description": "Complete an in-progress task. Reports unblocked downstream tasks.",
-     "input_schema": {"type": "object",
-                      "properties": {"task_id": {"type": "string"}},
-                      "required": ["task_id"]}},
-    {"name": "schedule_cron",
-     "description": "Schedule a cron job. cron is 5-field: min hour dom month dow.",
-     "input_schema": {"type": "object",
-                      "properties": {
-                          "cron": {"type": "string",
-                                   "description": "5-field cron expression"},
-                          "prompt": {"type": "string",
-                                     "description": "Message to inject when fired"},
-                          "recurring": {"type": "boolean",
-                                        "description": "True=recurring, False=one-shot"},
-                          "durable": {"type": "boolean",
-                                      "description": "True=persist to disk"}},
-                      "required": ["cron", "prompt"]}},
-    {"name": "list_crons",
-     "description": "List all registered cron jobs.",
-     "input_schema": {"type": "object", "properties": {},
-                      "required": []}},
-    {"name": "cancel_cron",
-     "description": "Cancel a cron job by ID.",
-     "input_schema": {"type": "object",
-                      "properties": {"job_id": {"type": "string"}},
-                      "required": ["job_id"]}},
-    {"name": "spawn_teammate",
-     "description": "Spawn a teammate agent in a background thread.",
-     "input_schema": {"type": "object",
-                      "properties": {
-                          "name": {"type": "string"},
-                          "role": {"type": "string"},
-                          "prompt": {"type": "string"}},
-                      "required": ["name", "role", "prompt"]}},
-    {"name": "send_message",
-     "description": "Send a message to a teammate via MessageBus.",
-     "input_schema": {"type": "object",
-                      "properties": {"to": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["to", "content"]}},
-    {"name": "check_inbox",
-     "description": "Check Lead's inbox for teammate messages.",
-     "input_schema": {"type": "object", "properties": {},
-                      "required": []}},
+    function_tool("bash", "Run a shell command.",
+                  {"type": "object",
+                   "properties": {
+                       "command": {"type": "string"},
+                       "run_in_background": {"type": "boolean"}},
+                   "required": ["command"]}),
+    function_tool("read_file", "Read file contents.",
+                  {"type": "object",
+                   "properties": {"path": {"type": "string"},
+                                  "limit": {"type": "integer"}},
+                   "required": ["path"]}),
+    function_tool("write_file", "Write content to a file.",
+                  {"type": "object",
+                   "properties": {"path": {"type": "string"},
+                                  "content": {"type": "string"}},
+                   "required": ["path", "content"]}),
+    function_tool("create_task", "Create a new task with optional blockedBy dependencies.",
+                  {"type": "object",
+                   "properties": {
+                       "subject": {"type": "string"},
+                       "description": {"type": "string"},
+                       "blockedBy": {"type": "array",
+                                     "items": {"type": "string"}}},
+                   "required": ["subject"]}),
+    function_tool("list_tasks", "List all tasks with status, owner, and dependencies.",
+                  {"type": "object", "properties": {}, "required": []}),
+    function_tool("get_task", "Get full details of a specific task by ID.",
+                  {"type": "object",
+                   "properties": {"task_id": {"type": "string"}},
+                   "required": ["task_id"]}),
+    function_tool("claim_task", "Claim a pending task. Sets owner, changes status to in_progress.",
+                  {"type": "object",
+                   "properties": {"task_id": {"type": "string"}},
+                   "required": ["task_id"]}),
+    function_tool("complete_task", "Complete an in-progress task. Reports unblocked downstream tasks.",
+                  {"type": "object",
+                   "properties": {"task_id": {"type": "string"}},
+                   "required": ["task_id"]}),
+    function_tool("schedule_cron", "Schedule a cron job. cron is 5-field: min hour dom month dow.",
+                  {"type": "object",
+                   "properties": {
+                       "cron": {"type": "string",
+                                "description": "5-field cron expression"},
+                       "prompt": {"type": "string",
+                                  "description": "Message to inject when fired"},
+                       "recurring": {"type": "boolean",
+                                     "description": "True=recurring, False=one-shot"},
+                       "durable": {"type": "boolean",
+                                   "description": "True=persist to disk"}},
+                   "required": ["cron", "prompt"]}),
+    function_tool("list_crons", "List all registered cron jobs.",
+                  {"type": "object", "properties": {}, "required": []}),
+    function_tool("cancel_cron", "Cancel a cron job by ID.",
+                  {"type": "object",
+                   "properties": {"job_id": {"type": "string"}},
+                   "required": ["job_id"]}),
+    function_tool("spawn_teammate", "Spawn a teammate agent in a background thread.",
+                  {"type": "object",
+                   "properties": {
+                       "name": {"type": "string"},
+                       "role": {"type": "string"},
+                       "prompt": {"type": "string"}},
+                   "required": ["name", "role", "prompt"]}),
+    function_tool("send_message", "Send a message to a teammate via MessageBus.",
+                  {"type": "object",
+                   "properties": {"to": {"type": "string"},
+                                  "content": {"type": "string"}},
+                   "required": ["to", "content"]}),
+    function_tool("check_inbox", "Check Lead's inbox for teammate messages.",
+                  {"type": "object", "properties": {}, "required": []}),
 ]
 
 
@@ -833,7 +843,7 @@ def update_context(context: dict, messages: list) -> dict:
         if content:
             memories = content
     return {
-        "enabled_tools": [t["name"] for t in TOOLS],
+        "enabled_tools": [t["function"]["name"] for t in TOOLS],
         "workspace": str(WORKDIR),
         "memories": memories,
     }
@@ -855,45 +865,56 @@ def agent_loop(messages: list, context: dict):
             print(f"  \033[35m[inject cron] {job.prompt[:50]}\033[0m")
 
         try:
-            response = client.messages.create(
-                model=MODEL, system=system, messages=messages,
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "system", "content": system}, *messages],
                 tools=TOOLS, max_tokens=8000)
         except Exception as e:
-            messages.append({"role": "assistant", "content": [
-                {"type": "text",
-                 "text": f"[Error] {type(e).__name__}: {e}"}]})
+            messages.append({"role": "assistant",
+                             "content": f"[Error] {type(e).__name__}: {e}"})
             return
 
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        message = response.choices[0].message
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
+        if not message.tool_calls:
             return
 
-        results = []
-        for block in response.content:
-            if block.type != "tool_use":
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": f"Error: Invalid tool arguments: {e}",
+                })
                 continue
-            print(f"\033[36m> {block.name}\033[0m")
+            print(f"\033[36m> {tool_name}\033[0m")
 
-            if should_run_background(block.name, block.input):
-                bg_id = start_background_task(block)
-                results.append({"type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": f"[Background task {bg_id} started] "
-                                           f"Result will be available when complete."})
+            if should_run_background(tool_name, args):
+                bg_id = start_background_task(tool_call, tool_name, args)
+                output = (f"[Background task {bg_id} started] "
+                          f"Result will be available when complete.")
             else:
-                output = execute_tool(block)
+                output = execute_tool(tool_name, args)
                 print(str(output)[:300])
-                results.append({"type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": output})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": output,
+            })
 
-        # Merge background tool results + notifications into one user message
-        user_content = list(results)
+        # Inject completed background notifications as normal user messages.
         bg_notifications = collect_background_results()
         if bg_notifications:
             for notif in bg_notifications:
-                user_content.append({"type": "text", "text": notif})
-        messages.append({"role": "user", "content": user_content})
+                messages.append({"role": "user", "content": notif})
         context = update_context(context, messages)
         system = get_system_prompt(context)
 
@@ -913,9 +934,9 @@ if __name__ == "__main__":
         history.append({"role": "user", "content": query})
         agent_loop(history, context)
         context = update_context(context, history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text":
-                print(block.text)
+        response_content = history[-1]["content"]
+        if isinstance(response_content, str):
+            print(response_content)
 
         # Check inbox for teammate results → inject into history
         inbox = BUS.read_inbox("lead")

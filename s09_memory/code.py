@@ -21,11 +21,13 @@ Flow in agent_loop:
 Builds on s08 (context compact). Usage:
 
     python s09_memory/code.py
-    Needs: pip install anthropic python-dotenv + ANTHROPIC_API_KEY in .env
+    Needs: pip install openai python-dotenv + DEEPSEEK_API_KEY in .env
 """
 
 import os, subprocess, json, time, re
 from pathlib import Path
+
+from s20_comprehensive.code import print_turn_assistants
 
 try:
     import readline
@@ -33,20 +35,25 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"): os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=True)
 
-WORKDIR = Path.cwd()
+WORKDIR = ROOT
 MEMORY_DIR = WORKDIR / ".memory"; MEMORY_DIR.mkdir(exist_ok=True)
 MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("Missing DEEPSEEK_API_KEY. Set it before running this script.")
+
+client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+MODEL = os.getenv("MODEL_ID", "deepseek-v4-flash")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -172,12 +179,12 @@ def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
     )
 
     try:
-        response = client.messages.create(
+        response = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=200,
         )
-        text = extract_text(response.content).strip()
+        text = (response.choices[0].message.content or "").strip()
         # Extract JSON array from response
         match = re.search(r'\[.*?\]', text, re.DOTALL)
         if match:
@@ -241,7 +248,7 @@ def extract_memories(messages: list):
     # Check existing memories to avoid duplicates
     existing = list_memory_files()
     existing_desc = "\n".join(f"- {m['name']}: {m['description']}" for m in existing) if existing else "(none)"
-
+    # 那最近的10条消息和已经存在的记忆，去让大模型生成新的记忆返回
     prompt = (
         "Extract user preferences, constraints, or project facts from this dialogue.\n"
         "Return a JSON array. Each item: {name, type, description, body}.\n"
@@ -256,10 +263,10 @@ def extract_memories(messages: list):
     )
 
     try:
-        response = client.messages.create(
+        response = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=800
         )
-        text = extract_text(response.content).strip()
+        text = (response.choices[0].message.content or "").strip()
         # Extract JSON array from response
         match = re.search(r'\[.*\]', text, re.DOTALL)
         if not match:
@@ -306,10 +313,10 @@ def consolidate_memories():
     )
 
     try:
-        response = client.messages.create(
+        response = client.chat.completions.create(
             model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=3000
         )
-        text = extract_text(response.content).strip()
+        text = (response.choices[0].message.content or "").strip()
         match = re.search(r'\[.*\]', text, re.DOTALL)
         if not match:
             return
@@ -400,17 +407,18 @@ def run_glob(pattern: str) -> str:
     except Exception as e: return f"Error: {e}"
 
 def extract_text(content) -> str:
-    if not isinstance(content, list): return str(content)
+    if isinstance(content, str): return content
+    if not isinstance(content, list): return str(content or "")
     return "\n".join(getattr(b, "text", "") for b in content if getattr(b, "type", None) == "text")
 
 # Subagent (simplified from s06-s07)
 SUB_TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
 ]
 SUB_HANDLERS = {"bash": run_bash, "read_file": run_read, "write_file": run_write}
 
@@ -418,18 +426,32 @@ def spawn_subagent(description: str) -> str:
     print(f"\n\033[35m[Subagent spawned]\033[0m")
     messages = [{"role": "user", "content": description}]
     for _ in range(30):
-        response = client.messages.create(model=MODEL, system=SUB_SYSTEM,
-            messages=messages, tools=SUB_TOOLS, max_tokens=8000)
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use": break
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                handler = SUB_HANDLERS.get(block.name)
-                output = handler(**block.input) if handler else f"Unknown: {block.name}"
-                print(f"  \033[90m[sub] {block.name}: {str(output)[:100]}\033[0m")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "system", "content": SUB_SYSTEM}, *messages],
+            tools=SUB_TOOLS,
+            max_tokens=8000,
+        )
+        message = response.choices[0].message
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
+        if not message.tool_calls: break
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                                 "content": f"Error: Invalid tool arguments: {e}"})
+                continue
+            handler = SUB_HANDLERS.get(tool_name)
+            output = handler(**args) if handler else f"Unknown: {tool_name}"
+            print(f"  \033[90m[sub] {tool_name}: {str(output)[:100]}\033[0m")
+            messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": output})
     result = extract_text(messages[-1]["content"])
     if not result:
         for msg in reversed(messages):
@@ -455,12 +477,16 @@ def _block_type(block):
 def _message_has_tool_use(msg):
     if msg.get("role") != "assistant":
         return False
+    if msg.get("tool_calls"):
+        return True
     content = msg.get("content")
     if not isinstance(content, list):
         return False
     return any(_block_type(block) == "tool_use" for block in content)
 
 def _is_tool_result_message(msg):
+    if msg.get("role") == "tool":
+        return True
     if msg.get("role") != "user":
         return False
     content = msg.get("content")
@@ -485,6 +511,9 @@ def snip_compact(msgs, mx=50):
 def collect_tool_results(msgs):
     blocks = []
     for mi, msg in enumerate(msgs):
+        if msg.get("role") == "tool":
+            blocks.append((mi, None, msg))
+            continue
         if msg.get("role") != "user" or not isinstance(msg.get("content"), list): continue
         for bi, block in enumerate(msg["content"]):
             if isinstance(block, dict) and block.get("type") == "tool_result": blocks.append((mi, bi, block))
@@ -505,16 +534,19 @@ def persist_large(tid, out):
     return f"<persisted-output>\nFull: {p}\nPreview:\n{out[:2000]}\n</persisted-output>"
 
 def tool_result_budget(msgs, mx=200_000):
-    last = msgs[-1] if msgs else None
-    if not last or last.get("role") != "user" or not isinstance(last.get("content"), list): return msgs
-    blocks = [(i, b) for i, b in enumerate(last["content"]) if isinstance(b, dict) and b.get("type") == "tool_result"]
+    blocks = [(i, m) for i, m in enumerate(msgs) if m.get("role") == "tool"]
+    if not blocks:
+        last = msgs[-1] if msgs else None
+        if not last or last.get("role") != "user" or not isinstance(last.get("content"), list): return msgs
+        blocks = [(i, b) for i, b in enumerate(last["content"]) if isinstance(b, dict) and b.get("type") == "tool_result"]
     total = sum(len(str(b.get("content", ""))) for _, b in blocks)
     if total <= mx: return msgs
     for _, block in sorted(blocks, key=lambda p: len(str(p[1].get("content", ""))), reverse=True):
         if total <= mx: break
         c = str(block.get("content", ""))
         if len(c) <= PERSIST_THRESHOLD: continue
-        block["content"] = persist_large(block.get("tool_use_id", "?"), c)
+        tid = block.get("tool_call_id") or block.get("tool_use_id", "?")
+        block["content"] = persist_large(tid, c)
         total = sum(len(str(b.get("content", ""))) for _, b in blocks)
     return msgs
 
@@ -527,11 +559,11 @@ def write_transcript(msgs):
 
 def summarize_history(msgs):
     conv = json.dumps(msgs, default=str)[:80000]
-    r = client.messages.create(model=MODEL, messages=[{"role": "user", "content":
+    r = client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content":
         "Summarize this coding-agent conversation so work can continue.\n"
         "Preserve: 1. current goal, 2. key findings, 3. files changed, 4. remaining work, 5. user constraints.\n\n" + conv}],
         max_tokens=2000)
-    return extract_text(r.content).strip()
+    return (r.choices[0].message.content or "").strip()
 
 def compact_history(msgs):
     write_transcript(msgs)
@@ -554,18 +586,18 @@ def reactive_compact(msgs):
 # ═══════════════════════════════════════════════════════════
 
 TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-    {"name": "glob", "description": "Find files matching a glob pattern.",
-     "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
-    {"name": "task", "description": "Launch a subagent to handle a subtask.",
-     "input_schema": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "Replace exact text in a file once.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
+    {"type": "function", "function": {"name": "glob", "description": "Find files matching a glob pattern.",
+     "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}},
+    {"type": "function", "function": {"name": "task", "description": "Launch a subagent to handle a subtask.",
+     "parameters": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}}},
 ]
 
 TOOL_HANDLERS = {
@@ -583,11 +615,11 @@ MAX_REACTIVE_RETRIES = 1
 def agent_loop(messages: list):
     reactive_retries = 0
     # s09: inject relevant memory content into the current user turn
+    # 进入循环前加载相关记忆
     memories_content = load_memories(messages)
     memory_turn = len(messages) - 1 if messages and isinstance(messages[-1].get("content"), str) else None
     # s09: build system once per user turn; memory is updated after the loop returns
     system = build_system()
-
     while True:
         # s09: save pre-compression snapshot for accurate memory extraction
         pre_compress = [m if isinstance(m, dict) else {"role": m.get("role",""),
@@ -610,8 +642,11 @@ def agent_loop(messages: list):
                     **messages[memory_turn],
                     "content": memories_content + "\n\n" + messages[memory_turn]["content"],
                 }
-            response = client.messages.create(
-                model=MODEL, system=system, messages=request_messages, tools=TOOLS, max_tokens=8000
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "system", "content": system}, *request_messages],
+                tools=TOOLS,
+                max_tokens=8000,
             )
             reactive_retries = 0
         except Exception as e:
@@ -622,22 +657,32 @@ def agent_loop(messages: list):
                 continue
             raise
 
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        message = response.choices[0].message
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
+        if not message.tool_calls:
             # s09: extract from pre-compression snapshot for full fidelity
             extract_memories(pre_compress)
             consolidate_memories()
             return
 
-        results = []
-        for block in response.content:
-            if block.type != "tool_use": continue
-            print(f"\033[36m> {block.name}\033[0m")
-            handler = TOOL_HANDLERS.get(block.name)
-            output = handler(**block.input) if handler else f"Unknown: {block.name}"
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                                 "content": f"Error: Invalid tool arguments: {e}"})
+                continue
+            print(f"\033[36m> {tool_name}\033[0m")
+            handler = TOOL_HANDLERS.get(tool_name)
+            output = handler(**args) if handler else f"Unknown: {tool_name}"
             print(str(output)[:200])
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
+            messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": output})
 
 
 if __name__ == "__main__":
@@ -650,6 +695,6 @@ if __name__ == "__main__":
         if query.strip().lower() in ("q", "exit", ""): break
         history.append({"role": "user", "content": query})
         agent_loop(history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text": print(block.text)
+        response_content = history[-1]["content"]
+        if isinstance(response_content, str): print(response_content)
         print()

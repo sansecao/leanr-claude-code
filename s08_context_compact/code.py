@@ -29,7 +29,7 @@ Execution order matches CC source: budget → snip → micro → auto.
 Builds on s07 (skill loading). Usage:
 
     python s08_context_compact/code.py
-    Needs: pip install anthropic python-dotenv + ANTHROPIC_API_KEY in .env
+    Needs: pip install openai python-dotenv + DEEPSEEK_API_KEY in .env
 """
 
 import ast, json, os, subprocess, time
@@ -41,18 +41,23 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"): os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=True)
 
-WORKDIR = Path.cwd()
+WORKDIR = ROOT
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("Missing DEEPSEEK_API_KEY. Set it before running this script.")
+
+client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+MODEL = os.getenv("MODEL_ID", "deepseek-v4-flash")
 CURRENT_TODOS: list[dict] = []
 
 # s07: Skill catalog scan (inherited from s07)
@@ -199,7 +204,8 @@ def run_todo_write(todos: list) -> str:
     return f"Updated {len(CURRENT_TODOS)} tasks"
 
 def extract_text(content) -> str:
-    if not isinstance(content, list): return str(content)
+    if isinstance(content, str): return content
+    if not isinstance(content, list): return str(content or "")
     return "\n".join(getattr(b, "text", "") for b in content if getattr(b, "type", None) == "text")
 
 
@@ -208,16 +214,16 @@ def extract_text(content) -> str:
 # ═══════════════════════════════════════════════════════════
 
 SUB_TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-    {"name": "glob", "description": "Find files matching a glob pattern.",
-     "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "Replace exact text in a file once.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
+    {"type": "function", "function": {"name": "glob", "description": "Find files matching a glob pattern.",
+     "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}},
 ]
 SUB_HANDLERS = {"bash": run_bash, "read_file": run_read, "write_file": run_write,
                 "edit_file": run_edit, "glob": run_glob}
@@ -226,25 +232,40 @@ def spawn_subagent(description: str) -> str:
     print(f"\n\033[35m[Subagent spawned]\033[0m")
     messages = [{"role": "user", "content": description}]
     for _ in range(30):
-        response = client.messages.create(model=MODEL, system=SUB_SYSTEM,
-            messages=messages, tools=SUB_TOOLS, max_tokens=8000)
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "system", "content": SUB_SYSTEM}, *messages],
+            tools=SUB_TOOLS,
+            max_tokens=8000,
+        )
+        message = response.choices[0].message
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
+        if not message.tool_calls:
             break
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                blocked = trigger_hooks("PreToolUse", block)
-                if blocked:
-                    results.append({"type": "tool_result", "tool_use_id": block.id,
-                                    "content": str(blocked)})
-                    continue
-                handler = SUB_HANDLERS.get(block.name)
-                output = handler(**block.input) if handler else f"Unknown: {block.name}"
-                trigger_hooks("PostToolUse", block, output)
-                print(f"  \033[90m[sub] {block.name}: {str(output)[:100]}\033[0m")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                                 "content": f"Error: Invalid tool arguments: {e}"})
+                continue
+            blocked = trigger_hooks("PreToolUse", tool_name, args)
+            if blocked:
+                messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                                 "content": str(blocked)})
+                continue
+            handler = SUB_HANDLERS.get(tool_name)
+            output = handler(**args) if handler else f"Unknown: {tool_name}"
+            trigger_hooks("PostToolUse", tool_name, args, output)
+            print(f"  \033[90m[sub] {tool_name}: {str(output)[:100]}\033[0m")
+            messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                             "content": output})
     result = extract_text(messages[-1]["content"])
     if not result:
         for msg in reversed(messages):
@@ -275,6 +296,8 @@ def _block_type(block):
 def _message_has_tool_use(msg):
     if msg.get("role") != "assistant":
         return False
+    if msg.get("tool_calls"):
+        return True
     content = msg.get("content")
     if not isinstance(content, list):
         return False
@@ -282,6 +305,8 @@ def _message_has_tool_use(msg):
 
 
 def _is_tool_result_message(msg):
+    if msg.get("role") == "tool":
+        return True
     if msg.get("role") != "user":
         return False
     content = msg.get("content")
@@ -313,6 +338,9 @@ def snip_compact(messages, max_messages=50):
 def collect_tool_results(messages):
     blocks = []
     for mi, msg in enumerate(messages):
+        if msg.get("role") == "tool":
+            blocks.append((mi, None, msg))
+            continue
         if msg.get("role") != "user" or not isinstance(msg.get("content"), list): continue
         for bi, block in enumerate(msg["content"]):
             if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -337,9 +365,11 @@ def persist_large_output(tool_use_id, output):
     return f"<persisted-output>\nFull output: {path}\nPreview:\n{output[:2000]}\n</persisted-output>"
 
 def tool_result_budget(messages, max_bytes=200_000):
-    last = messages[-1] if messages else None
-    if not last or last.get("role") != "user" or not isinstance(last.get("content"), list): return messages
-    blocks = [(i, b) for i, b in enumerate(last["content"]) if isinstance(b, dict) and b.get("type") == "tool_result"]
+    blocks = [(i, m) for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if not blocks:
+        last = messages[-1] if messages else None
+        if not last or last.get("role") != "user" or not isinstance(last.get("content"), list): return messages
+        blocks = [(i, b) for i, b in enumerate(last["content"]) if isinstance(b, dict) and b.get("type") == "tool_result"]
     total = sum(len(str(b.get("content", ""))) for _, b in blocks)
     if total <= max_bytes: return messages
     ranked = sorted(blocks, key=lambda p: len(str(p[1].get("content", ""))), reverse=True)
@@ -347,7 +377,7 @@ def tool_result_budget(messages, max_bytes=200_000):
         if total <= max_bytes: break
         content = str(block.get("content", ""))
         if len(content) <= PERSIST_THRESHOLD: continue
-        tid = block.get("tool_use_id", "unknown")
+        tid = block.get("tool_call_id") or block.get("tool_use_id", "unknown")
         block["content"] = persist_large_output(tid, content)
         total = sum(len(str(b.get("content", ""))) for _, b in blocks)
     return messages
@@ -366,11 +396,12 @@ def summarize_history(messages):
     prompt = ("Summarize this coding-agent conversation so work can continue.\n"
               "Preserve: 1. current goal, 2. key findings/decisions, 3. files read/changed, "
               "4. remaining work, 5. user constraints.\nBe compact but concrete.\n\n" + conversation)
-    response = client.messages.create(model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=2000)
-    return "\n".join(
-        getattr(block, "text", "")
-        for block in response.content
-        if getattr(block, "type", None) == "text").strip() or "(empty summary)"
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=2000,
+    )
+    return (response.choices[0].message.content or "").strip() or "(empty summary)"
 
 def compact_history(messages):
     transcript_path = write_transcript(messages)
@@ -396,25 +427,25 @@ def reactive_compact(messages):
 # ═══════════════════════════════════════════════════════════
 
 TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-    {"name": "glob", "description": "Find files matching a glob pattern.",
-     "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
-    {"name": "todo_write", "description": "Create and manage a task list for your current coding session.",
-     "input_schema": {"type": "object", "properties": {"todos": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["todos"]}},
-    {"name": "task", "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
-     "input_schema": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}},
-    {"name": "load_skill", "description": "Load the full content of a skill by name.",
-     "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "Replace exact text in a file once.",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
+    {"type": "function", "function": {"name": "glob", "description": "Find files matching a glob pattern.",
+     "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}},
+    {"type": "function", "function": {"name": "todo_write", "description": "Create and manage a task list for your current coding session.",
+     "parameters": {"type": "object", "properties": {"todos": {"type": "array", "items": {"type": "object", "properties": {"content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["todos"]}}},
+    {"type": "function", "function": {"name": "task", "description": "Launch a subagent to handle a complex subtask. Returns only the final conclusion.",
+     "parameters": {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}}},
+    {"type": "function", "function": {"name": "load_skill", "description": "Load the full content of a skill by name.",
+     "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
     # s08 change: new compact tool — triggers compact_history, not a no-op
-    {"name": "compact", "description": "Summarize earlier conversation to free context space.",
-     "input_schema": {"type": "object", "properties": {"focus": {"type": "string"}}}},
+    {"type": "function", "function": {"name": "compact", "description": "Summarize earlier conversation to free context space.",
+     "parameters": {"type": "object", "properties": {"focus": {"type": "string"}}}}},
 ]
 
 TOOL_HANDLERS = {
@@ -432,13 +463,13 @@ def trigger_hooks(event, *args):
     return None
 
 DENY_LIST = ["rm -rf /", "sudo", "shutdown"]
-def permission_hook(block):
-    if block.name == "bash":
+def permission_hook(tool_name: str, args: dict):
+    if tool_name == "bash":
         for p in DENY_LIST:
-            if p in block.input.get("command", ""): return "Permission denied"
+            if p in args.get("command", ""): return "Permission denied"
     return None
-def log_hook(block):
-    print(f"\033[90m[HOOK] {block.name}\033[0m")
+def log_hook(tool_name: str, args: dict):
+    print(f"\033[90m[HOOK] {tool_name}\033[0m")
     return None
 
 HOOKS["PreToolUse"].append(permission_hook)
@@ -456,6 +487,7 @@ def agent_loop(messages: list):
     while True:
         # s08 change: three preprocessors (0 API calls, cheap first)
         # Order matches CC source: budget → snip → micro
+        
         messages[:] = tool_result_budget(messages)    # L3: persist large results first
         messages[:] = snip_compact(messages)          # L1: trim middle
         messages[:] = micro_compact(messages)         # L2: old result placeholders
@@ -464,9 +496,13 @@ def agent_loop(messages: list):
         if estimate_size(messages) > CONTEXT_LIMIT:
             print("[auto compact]")
             messages[:] = compact_history(messages)
-
         try:
-            response = client.messages.create(model=MODEL, system=SYSTEM, messages=messages, tools=TOOLS, max_tokens=8000)
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "system", "content": SYSTEM}, *messages],
+                tools=TOOLS,
+                max_tokens=8000,
+            )
             reactive_retries = 0  # reset on successful API call
         except Exception as e:
             if ("prompt_too_long" in str(e).lower() or "too many tokens" in str(e).lower()) and reactive_retries < MAX_REACTIVE_RETRIES:
@@ -476,36 +512,43 @@ def agent_loop(messages: list):
                 continue
             raise
 
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use": return
+        message = response.choices[0].message
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
+        if not message.tool_calls: return
 
-        results = []
-        for block in response.content:
-            if block.type != "tool_use": continue
-            print(f"\033[36m> {block.name}\033[0m")
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({"role": "tool", "tool_call_id": tool_call.id,
+                                 "content": f"Error: Invalid tool arguments: {e}"})
+                continue
+            print(f"\033[36m> {tool_name}\033[0m")
 
             # s08: compact tool triggers compact_history, not a no-op string
-            if block.name == "compact":
+            if tool_name == "compact":
                 messages[:] = compact_history(messages)
-                results.append({"type": "tool_result", "tool_use_id": block.id,
-                                "content": "[Compacted. Conversation history has been summarized.]"})
-                messages.append({"role": "user", "content": results})
                 break  # end current turn, start fresh with compacted context
 
-            blocked = trigger_hooks("PreToolUse", block)
+            blocked = trigger_hooks("PreToolUse", tool_name, args)
             if blocked:
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(blocked)})
+                messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": str(blocked)})
                 continue
-            handler = TOOL_HANDLERS.get(block.name)
-            output = handler(**block.input) if handler else f"Unknown: {block.name}"
-            trigger_hooks("PostToolUse", block, output)
+            handler = TOOL_HANDLERS.get(tool_name)
+            output = handler(**args) if handler else f"Unknown: {tool_name}"
+            trigger_hooks("PostToolUse", tool_name, args, output)
             print(str(output)[:200])
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
+            messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": str(output)})
         else:
             # normal path: no compact was called
-            messages.append({"role": "user", "content": results})
             continue
-        # compact was called: results already appended above
+        # compact was called: history was replaced with a compacted summary
         continue
 
 
@@ -519,6 +562,6 @@ if __name__ == "__main__":
         if query.strip().lower() in ("q", "exit", ""): break
         history.append({"role": "user", "content": query})
         agent_loop(history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text": print(block.text)
+        response_content = history[-1]["content"]
+        if isinstance(response_content, str): print(response_content)
         print()

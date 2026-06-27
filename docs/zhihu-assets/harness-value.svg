@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="960" viewBox="0 0 1800 960">
+  <defs>
+    <linearGradient id="model" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0%" stop-color="#0f4c81"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="harness" x1="0" x2="1">
+      <stop offset="0%" stop-color="#fff7ed"/>
+      <stop offset="100%" stop-color="#eef2ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#0f172a" flood-opacity="0.18"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto">
+      <path d="M2 2 L10 6 L2 10 Z" fill="#2563eb"/>
+    </marker>
+    <style>
+      .title{font:700 58px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#0f172a}
+      .subtitle{font:500 28px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#475569}
+      .label{font:700 36px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#0f172a}
+      .small{font:500 24px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#475569}
+      .white{fill:#fff}
+      .pill{font:650 25px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#1e293b}
+    </style>
+  </defs>
+  <rect width="1800" height="960" rx="44" fill="#f8fafc"/>
+  <text x="110" y="110" class="title">Agent 的智能来自模型，能力落地靠 Harness</text>
+  <text x="110" y="158" class="subtitle">Harness 把模型的意图接到真实世界：工具、权限、记忆、任务、协作、插件</text>
+
+  <g filter="url(#shadow)">
+    <rect x="105" y="278" width="360" height="300" rx="32" fill="url(#model)"/>
+    <text x="285" y="390" text-anchor="middle" class="label white">模型</text>
+    <text x="285" y="438" text-anchor="middle" class="small white">感知 · 推理 · 决策</text>
+    <text x="285" y="486" text-anchor="middle" class="small white">决定下一步做什么</text>
+  </g>
+
+  <path d="M500 428 C570 428 600 428 665 428" fill="none" stroke="#2563eb" stroke-width="8" marker-end="url(#arrow)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="690" y="220" width="520" height="430" rx="34" fill="url(#harness)" stroke="#f97316" stroke-width="5"/>
+    <text x="950" y="298" text-anchor="middle" class="label">Harness 工程层</text>
+    <text x="950" y="342" text-anchor="middle" class="small">把“想做”变成“能做”</text>
+    <rect x="755" y="388" width="170" height="58" rx="20" fill="#fff" stroke="#fdba74" stroke-width="3"/>
+    <text x="840" y="426" text-anchor="middle" class="pill">Tools</text>
+    <rect x="975" y="388" width="170" height="58" rx="20" fill="#fff" stroke="#93c5fd" stroke-width="3"/>
+    <text x="1060" y="426" text-anchor="middle" class="pill">Memory</text>
+    <rect x="755" y="472" width="170" height="58" rx="20" fill="#fff" stroke="#86efac" stroke-width="3"/>
+    <text x="840" y="510" text-anchor="middle" class="pill">Permission</text>
+    <rect x="975" y="472" width="170" height="58" rx="20" fill="#fff" stroke="#c4b5fd" stroke-width="3"/>
+    <text x="1060" y="510" text-anchor="middle" class="pill">Tasks</text>
+    <rect x="755" y="556" width="170" height="58" rx="20" fill="#fff" stroke="#fca5a5" stroke-width="3"/>
+    <text x="840" y="594" text-anchor="middle" class="pill">Teams</text>
+    <rect x="975" y="556" width="170" height="58" rx="20" fill="#fff" stroke="#67e8f9" stroke-width="3"/>
+    <text x="1060" y="594" text-anchor="middle" class="pill">MCP</text>
+  </g>
+
+  <path d="M1238 428 C1308 428 1338 428 1403 428" fill="none" stroke="#2563eb" stroke-width="8" marker-end="url(#arrow)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="1428" y="278" width="270" height="300" rx="32" fill="#ecfdf5" stroke="#22c55e" stroke-width="5"/>
+    <text x="1563" y="374" text-anchor="middle" class="label">真实世界</text>
+    <text x="1563" y="425" text-anchor="middle" class="small">文件 · Shell</text>
+    <text x="1563" y="468" text-anchor="middle" class="small">仓库 · 浏览器</text>
+    <text x="1563" y="511" text-anchor="middle" class="small">API · 数据库</text>
+  </g>
+
+  <rect x="245" y="740" width="1310" height="90" rx="28" fill="#fff" stroke="#cbd5e1" stroke-width="3"/>
+  <text x="900" y="795" text-anchor="middle" class="subtitle">这套专栏讲的不是“再写一段提示词”，而是如何把模型接进可行动、可恢复、可协作的工程系统。</text>
+</svg>

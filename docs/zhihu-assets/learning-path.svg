@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1000" viewBox="0 0 1800 1000">
+  <defs>
+    <style>
+      .title{font:700 58px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#0f172a}
+      .subtitle{font:500 28px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#475569}
+      .stage{font:700 30px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#0f172a}
+      .body{font:520 23px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#334155}
+      .num{font:800 42px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;fill:#fff}
+    </style>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#0f172a" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+  <rect width="1800" height="1000" rx="44" fill="#f8fafc"/>
+  <text x="110" y="108" class="title">20 篇文章，六个阶段，从能动手到能协作</text>
+  <text x="110" y="156" class="subtitle">每一阶段都只解决一个核心问题，最后合成一个完整 Agent Harness</text>
+
+  <g filter="url(#shadow)">
+    <rect x="95" y="250" width="250" height="540" rx="30" fill="#eff6ff" stroke="#60a5fa" stroke-width="4"/>
+    <circle cx="150" cy="315" r="36" fill="#2563eb"/>
+    <text x="150" y="330" text-anchor="middle" class="num">1</text>
+    <text x="220" y="322" text-anchor="middle" class="stage">能动手</text>
+    <text x="130" y="405" class="body">s01 Agent Loop</text>
+    <text x="130" y="453" class="body">s02 Tool Use</text>
+    <text x="130" y="501" class="body">s03 Permission</text>
+    <text x="130" y="549" class="body">s04 Hooks</text>
+    <text x="130" y="655" class="body">模型开始触达</text>
+    <text x="130" y="695" class="body">真实文件和命令</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="373" y="250" width="250" height="540" rx="30" fill="#fff7ed" stroke="#fb923c" stroke-width="4"/>
+    <circle cx="428" cy="315" r="36" fill="#f97316"/>
+    <text x="428" y="330" text-anchor="middle" class="num">2</text>
+    <text x="500" y="322" text-anchor="middle" class="stage">做复杂任务</text>
+    <text x="408" y="405" class="body">s05 TodoWrite</text>
+    <text x="408" y="453" class="body">s06 Subagent</text>
+    <text x="408" y="501" class="body">s07 Skill Loading</text>
+    <text x="408" y="655" class="body">会规划、会拆分</text>
+    <text x="408" y="695" class="body">会按需加载知识</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="651" y="250" width="250" height="540" rx="30" fill="#ecfdf5" stroke="#34d399" stroke-width="4"/>
+    <circle cx="706" cy="315" r="36" fill="#059669"/>
+    <text x="706" y="330" text-anchor="middle" class="num">3</text>
+    <text x="776" y="322" text-anchor="middle" class="stage">记住和恢复</text>
+    <text x="686" y="405" class="body">s08 Context</text>
+    <text x="686" y="453" class="body">s09 Memory</text>
+    <text x="686" y="501" class="body">s10 Prompt</text>
+    <text x="686" y="549" class="body">s11 Recovery</text>
+    <text x="686" y="655" class="body">上下文不爆炸</text>
+    <text x="686" y="695" class="body">错误可恢复</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="929" y="250" width="250" height="540" rx="30" fill="#f5f3ff" stroke="#a78bfa" stroke-width="4"/>
+    <circle cx="984" cy="315" r="36" fill="#7c3aed"/>
+    <text x="984" y="330" text-anchor="middle" class="num">4</text>
+    <text x="1054" y="322" text-anchor="middle" class="stage">长期运行</text>
+    <text x="964" y="405" class="body">s12 Task System</text>
+    <text x="964" y="453" class="body">s13 Background</text>
+    <text x="964" y="501" class="body">s14 Cron</text>
+    <text x="964" y="655" class="body">任务能落盘</text>
+    <text x="964" y="695" class="body">后台和定时触发</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="1207" y="250" width="250" height="540" rx="30" fill="#fef2f2" stroke="#f87171" stroke-width="4"/>
+    <circle cx="1262" cy="315" r="36" fill="#dc2626"/>
+    <text x="1262" y="330" text-anchor="middle" class="num">5</text>
+    <text x="1332" y="322" text-anchor="middle" class="stage">多 Agent</text>
+    <text x="1242" y="405" class="body">s15 Teams</text>
+    <text x="1242" y="453" class="body">s16 Protocols</text>
+    <text x="1242" y="501" class="body">s17 Autonomous</text>
+    <text x="1242" y="549" class="body">s18 Worktree</text>
+    <text x="1242" y="655" class="body">能协作、能隔离</text>
+    <text x="1242" y="695" class="body">并行做任务</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="1485" y="250" width="220" height="540" rx="30" fill="#ecfeff" stroke="#22d3ee" stroke-width="4"/>
+    <circle cx="1540" cy="315" r="36" fill="#0891b2"/>
+    <text x="1540" y="330" text-anchor="middle" class="num">6</text>
+    <text x="1610" y="322" text-anchor="middle" class="stage">合体</text>
+    <text x="1520" y="405" class="body">s19 MCP</text>
+    <text x="1520" y="453" class="body">s20 Full Agent</text>
+    <text x="1520" y="655" class="body">接外部能力</text>
+    <text x="1520" y="695" class="body">回到完整系统</text>
+  </g>
+
+  <text x="900" y="905" text-anchor="middle" class="subtitle">阅读顺序：先理解最小循环，再逐层加机制。不要跳过前面的消息、工具和状态模型。</text>
+</svg>

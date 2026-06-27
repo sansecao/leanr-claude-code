@@ -3,7 +3,7 @@
 s11: Error Recovery — three recovery paths + exponential backoff.
 
 Run:  python s11_error_recovery/code.py
-Need: pip install anthropic python-dotenv + .env with ANTHROPIC_API_KEY
+Need: pip install openai python-dotenv + .env with DEEPSEEK_API_KEY
 
 Changes from s10:
   - LLM call wrapped in try/except with three recovery paths
@@ -33,18 +33,22 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=True)
 
-WORKDIR = Path.cwd()
+WORKDIR = ROOT
 MEMORY_DIR = WORKDIR / ".memory"
 MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-PRIMARY_MODEL = os.environ["MODEL_ID"]
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("Missing DEEPSEEK_API_KEY. Set it before running this script.")
+
+client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+PRIMARY_MODEL = os.getenv("MODEL_ID", "deepseek-v4-flash")
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL_ID")
 
 # ── Constants ──
@@ -139,20 +143,20 @@ def run_write(path: str, content: str) -> str:
 
 
 TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object",
-                      "properties": {"command": {"type": "string"}},
-                      "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "limit": {"type": "integer"}},
-                      "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command.",
+     "parameters": {"type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read file contents.",
+     "parameters": {"type": "object",
+                    "properties": {"path": {"type": "string"},
+                                   "limit": {"type": "integer"}},
+                    "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write content to a file.",
+     "parameters": {"type": "object",
+                    "properties": {"path": {"type": "string"},
+                                   "content": {"type": "string"}},
+                    "required": ["path", "content"]}}},
 ]
 
 TOOL_HANDLERS = {"bash": run_bash, "read_file": run_read, "write_file": run_write}
@@ -273,9 +277,11 @@ def agent_loop(messages: list, context: dict):
         try:
             response = with_retry(
                 lambda mt=max_tokens, mdl=state.current_model:
-                    client.messages.create(
-                        model=mdl, system=system, messages=messages,
-                        tools=TOOLS, max_tokens=mt),
+                    client.chat.completions.create(
+                        model=mdl,
+                        messages=[{"role": "system", "content": system}, *messages],
+                        tools=TOOLS,
+                        max_tokens=mt),
                 state)
         except Exception as e:
             # Path 2: prompt_too_long -> reactive compact (once)
@@ -285,20 +291,23 @@ def agent_loop(messages: list, context: dict):
                     state.has_attempted_reactive_compact = True
                     continue
                 print("  \033[31m[unrecoverable] still too long after compact\033[0m")
-                messages.append({"role": "assistant", "content": [
-                    {"type": "text",
-                     "text": "[Error] Context too large, cannot continue."}]})
+                messages.append({"role": "assistant",
+                                 "content": "[Error] Context too large, cannot continue."})
                 return
 
             # Unrecoverable
             name = type(e).__name__
             print(f"  \033[31m[unrecoverable] {name}: {str(e)[:100]}\033[0m")
-            messages.append({"role": "assistant", "content": [
-                {"type": "text", "text": f"[Error] {name}: {str(e)[:200]}"}]})
+            messages.append({"role": "assistant",
+                             "content": f"[Error] {name}: {str(e)[:200]}"})
             return
 
+        choice = response.choices[0]
+        message = choice.message
+        finish_reason = choice.finish_reason
+
         # ── Path 1: max_tokens -> escalate or continue ──
-        if response.stop_reason == "max_tokens":
+        if finish_reason == "length":
             # First escalation: don't append truncated output, retry same request
             if not state.has_escalated:
                 max_tokens = ESCALATED_MAX_TOKENS
@@ -307,7 +316,7 @@ def agent_loop(messages: list, context: dict):
                       f" {DEFAULT_MAX_TOKENS} -> {ESCALATED_MAX_TOKENS}\033[0m")
                 continue
             # 64K still truncated: save truncated output + continuation prompt
-            messages.append({"role": "assistant", "content": response.content})
+            messages.append({"role": "assistant", "content": message.content or ""})
             if state.recovery_count < MAX_RECOVERY_RETRIES:
                 messages.append({"role": "user", "content": CONTINUATION_PROMPT})
                 state.recovery_count += 1
@@ -318,23 +327,38 @@ def agent_loop(messages: list, context: dict):
             return
 
         # Normal completion: append assistant response
-        messages.append({"role": "assistant", "content": response.content})
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if message.tool_calls:
+            assistant_message["tool_calls"] = [
+                tool_call.model_dump() for tool_call in message.tool_calls
+            ]
+        messages.append(assistant_message)
 
-        if response.stop_reason != "tool_use":
+        if not message.tool_calls:
             return
 
         # ── Tool execution ──
-        results = []
-        for block in response.content:
-            if block.type != "tool_use":
+        for tool_call in message.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": f"Error: Invalid tool arguments: {e}",
+                })
                 continue
-            print(f"\033[36m> {block.name}\033[0m")
-            handler = TOOL_HANDLERS.get(block.name)
-            output = handler(**block.input) if handler else f"Unknown: {block.name}"
+
+            print(f"\033[36m> {tool_name}\033[0m")
+            handler = TOOL_HANDLERS.get(tool_name)
+            output = handler(**args) if handler else f"Unknown: {tool_name}"
             print(str(output)[:200])
-            results.append({"type": "tool_result",
-                            "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": output,
+            })
 
         context = update_context(context, messages)
         system = get_system_prompt(context)
@@ -357,9 +381,6 @@ if __name__ == "__main__":
         agent_loop(history, context)
         context = update_context(context, history)
         for msg in history[turn_start:]:
-            if msg.get("role") != "assistant":
-                continue
-            for block in msg["content"]:
-                if getattr(block, "type", None) == "text":
-                    print(block.text)
+            if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+                print(msg["content"])
         print()
